@@ -1,0 +1,30 @@
+.env
+.env.*
+!.env.example
+*credentials*.json
+*service-account*.json
+*.pem
+*.key
+
+# Python & FastAPI (Backend)
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+
+# React & Vite (Frontend - for Sprint 10)
+node_modules/
+dist/
+build/
+.vite/
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

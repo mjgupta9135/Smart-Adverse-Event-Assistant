@@ -1,0 +1,31 @@
+
+# Backend Framework
+fastapi
+uvicorn[standard]
+python-multipart
+
+# Configuration and Environment
+python-dotenv
+pydantic-settings
+
+# Google Cloud - AI
+google-cloud-aiplatform
+google-genai
+
+# Google Cloud - Storage and Database
+google-cloud-storage
+google-cloud-firestore
+
+# Google Cloud - Background Processing
+google-cloud-tasks
+
+# Authentication and Security
+firebase-admin
+google-auth
+
+# HTTP and API
+httpx
+requests
+
+# Logging and Utilities
+structlog
