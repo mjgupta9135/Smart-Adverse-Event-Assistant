@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     GCP_REGION: str = "us-central1"
     GCS_BUCKET_NAME: str = "smart-adverse-event-gcp-ai-st"
 
+    GEMINI_MODEL: str = "gemini-3-flash-preview"
+    GEMINI_LOCATION: str = "global"
+
     ENVIRONMENT: str = "development"
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"

@@ -21,6 +21,14 @@ ALLOWED_EXTENSIONS_BY_TYPE = {
     DocumentType.MEDICINE_PHOTO: {".png", ".jpg", ".jpeg", ".webp"},
     DocumentType.AUDIO_DESCRIPTION: {".mp3", ".wav", ".m4a", ".ogg", ".webm"},
 }
+
+STANDARD_FILENAME_LABELS = {
+    DocumentType.MEDICAL_HISTORY: "medical_report",
+    DocumentType.PRESCRIPTION_OR_BILL: "prescription_bill",
+    DocumentType.MEDICINE_PHOTO: "medicine_image",
+    DocumentType.AUDIO_DESCRIPTION: "audio",
+}
+
 MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB per file
 
 
@@ -52,7 +60,7 @@ class GCSService:
         document_type: DocumentType,
         filename: str,
         content: bytes,
-    ) -> str:
+    ) -> Tuple[str, str]:
         """Validate extension, non-empty content, and file size before uploading."""
         safe_original_name = self._sanitize_segment(Path(filename).name)
         ext = Path(safe_original_name).suffix.lower()
@@ -82,27 +90,27 @@ class GCSService:
                 error_code="FILE_TOO_LARGE",
             )
 
-        return safe_original_name
+        return safe_original_name, ext
 
     def upload_patient_bundle(
         self,
         files_payload: Dict[DocumentType, Tuple[str, bytes, str]],
     ) -> Tuple[str, List[dict]]:
-        """Validate all 4 documents first, then upload them under a unique patient_id."""
+        """Validate all 4 documents first, then upload with standardized patientId filenames."""
         # 1. Validate all 4 files before touching GCS (all-or-nothing)
         validated_files = []
         for doc_type, (filename, content, content_type) in files_payload.items():
-            safe_name = self._validate_file(doc_type, filename, content)
-            validated_files.append((doc_type, safe_name, content, content_type))
+            safe_name, ext = self._validate_file(doc_type, filename, content)
+            validated_files.append((doc_type, safe_name, ext, content, content_type))
 
-        # 2. Generate unique patient_id and upload all 4 files
+        # 2. Generate unique patient_id and upload with standardized names
         patient_id = self.generate_patient_id()
         uploaded_docs: List[dict] = []
 
         try:
-            for doc_type, safe_original_name, content, content_type in validated_files:
-                unique_prefix = uuid.uuid4().hex[:8]
-                stored_filename = f"{doc_type.value}_{unique_prefix}_{safe_original_name}"
+            for doc_type, safe_original_name, ext, content, content_type in validated_files:
+                standard_label = STANDARD_FILENAME_LABELS[doc_type]
+                stored_filename = f"{patient_id}_{standard_label}{ext}"
                 gcs_path = f"documents/{patient_id}/{stored_filename}"
 
                 blob = self.bucket.blob(gcs_path)
@@ -223,6 +231,62 @@ class GCSService:
                 message="Failed to download document from Google Cloud Storage.",
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 error_code="GCS_DOWNLOAD_ERROR",
+            )
+    def save_extraction_artifact(self, patient_id: str, artifact_name: str, json_content: str) -> str:
+        """Save extracted JSON for a step under extracted-data/{patient_id}/{artifact_name}.json."""
+        safe_patient_id = self._sanitize_segment(patient_id)
+        safe_artifact = self._sanitize_segment(artifact_name)
+        gcs_path = f"extracted-data/{safe_patient_id}/{safe_artifact}.json"
+
+        try:
+            blob = self.bucket.blob(gcs_path)
+            blob.metadata = {
+                "patient_id": safe_patient_id,
+                "artifact_name": safe_artifact,
+            }
+            blob.upload_from_string(
+                json_content,
+                content_type="application/json",
+            )
+            gcs_uri = f"gs://{self.bucket_name}/{gcs_path}"
+            logger.info(
+                "extraction_artifact_saved",
+                patient_id=safe_patient_id,
+                artifact_name=safe_artifact,
+                gcs_uri=gcs_uri,
+            )
+            return gcs_uri
+        except GoogleAPIError as exc:
+            logger.error("gcs_save_artifact_failed", patient_id=safe_patient_id, error=str(exc))
+            raise AppException(
+                message="Failed to save extraction artifact to Google Cloud Storage.",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="GCS_SAVE_EXTRACTION_ERROR",
+            )
+
+    def get_extraction_artifact(self, patient_id: str, artifact_name: str) -> str:
+        """Fetch previously saved extraction JSON artifact from GCS."""
+        safe_patient_id = self._sanitize_segment(patient_id)
+        safe_artifact = self._sanitize_segment(artifact_name)
+        gcs_path = f"extracted-data/{safe_patient_id}/{safe_artifact}.json"
+
+        try:
+            blob = self.bucket.blob(gcs_path)
+            if not blob.exists():
+                raise AppException(
+                    message=f"No '{safe_artifact}' extraction found for patient '{safe_patient_id}'.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    error_code="EXTRACTION_NOT_FOUND",
+                )
+            return blob.download_as_text(encoding="utf-8")
+        except AppException:
+            raise
+        except GoogleAPIError as exc:
+            logger.error("gcs_get_artifact_failed", patient_id=safe_patient_id, error=str(exc))
+            raise AppException(
+                message="Failed to retrieve extraction artifact from Google Cloud Storage.",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                error_code="GCS_GET_EXTRACTION_ERROR",
             )
 
 
