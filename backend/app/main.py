@@ -9,6 +9,8 @@ from app.utils.logger import get_logger, setup_logging
 from app.routes.documents import router as documents_router
 from app.routes.extraction import router as extraction_router
 
+from app.routes import assessment
+
 
 
 setup_logging()
@@ -62,3 +64,4 @@ app.include_router(
     prefix=settings.API_PREFIX,
 )
 app.include_router(extraction_router, prefix="/api/v1")
+app.include_router(assessment.router, prefix="/api/v1")
