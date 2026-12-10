@@ -1,6 +1,12 @@
+import json
 import re
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from difflib import SequenceMatcher
+from typing import Dict, List, Literal, Optional, Tuple
+
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
 
 from app.config.settings import settings
 from app.schemas.extraction import (
@@ -19,32 +25,109 @@ from app.utils.logger import get_logger
 
 logger = get_logger("triangulation_service")
 
-DRUG_CLASS_CONTRAINDICATIONS = [
-    {
-        "class_name": "Penicillin / Beta-Lactam",
-        "allergy_keywords": ["penicillin", "beta-lactam", "beta lactam", "ampicillin", "amoxicillin"],
-        "drug_keywords": ["amoxicillin", "amoxyclav", "augmentin", "ampicillin", "penicillin", "piperacillin", "cloxacillin"],
-    },
-    {
-        "class_name": "Sulfonamide",
-        "allergy_keywords": ["sulfa", "sulfonamide", "sulfamethoxazole", "cotrimoxazole"],
-        "drug_keywords": ["sulfamethoxazole", "sulfasalazine", "sulfadiazine", "cotrimoxazole"],
-    },
-    {
-        "class_name": "NSAID / Aspirin",
-        "allergy_keywords": ["nsaid", "aspirin", "ibuprofen", "diclofenac", "naproxen"],
-        "drug_keywords": ["aspirin", "ibuprofen", "diclofenac", "naproxen", "aceclofenac", "ketorolac"],
-    },
-]
+MONTH_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+# Universal pharmaceutical dosage-form & salt words (not drug-specific)
+GENERIC_FORMULATION_WORDS = {
+    "tablet", "tablets", "capsule", "capsules", "syrup", "suspension", "injection",
+    "cream", "ointment", "drops", "inhaler", "spray", "patch", "oral", "topical",
+    "sodium", "potassium", "calcium", "magnesium", "chloride", "hydrochloride",
+    "sulfate", "sulphate", "phosphate", "maleate", "tartrate", "mesylate", "besylate",
+    "acetate", "citrate", "nitrate", "oxide", "acid", "extended", "release", "plus",
+    "forte", "extra", "daily", "dose", "medicine", "drug",
+}
+
+ALLERGY_VERIFIER_SYSTEM_INSTRUCTION = """You are a clinical pharmacologist performing a strict allergy contraindication and pharmacological cross-reactivity check for pharmacovigilance triage.
+
+Rules:
+1. Evaluate ONLY the provided patient known_allergies list against the suspected_drug_brand and active_ingredients.
+2. Flag is_contraindicated_or_cross_reactive = true ONLY if there is an established direct match OR a clinically recognized pharmacological class cross-reactivity (e.g., same chemical class, shared active moiety, or well-established cross-allergy).
+3. Do NOT invent allergies or ingredients not present in the input.
+4. Set matched_allergy_index to the exact 0-based index from known_allergies that triggered the match (or null if no match).
+5. Keep clinical_rationale concise, objective, and grounded strictly in the input data.
+"""
+
+
+class AllergyCrossReactivityItem(BaseModel):
+    matched_allergy_index: int = Field(..., ge=0, description="0-based index in known_allergies")
+    matched_suspect_substance: str = Field(..., description="Exact drug or active ingredient from the suspect exposure")
+    pharmacological_class: str = Field(..., description="Pharmacological class or mechanism linking the allergy and suspect drug")
+    match_type: Literal["DIRECT_MATCH", "CLASS_CROSS_REACTIVITY"]
+    clinical_rationale: str = Field(..., description="Concise, objective clinical rationale for the contraindication alert")
+
+
+class AllergyCrossReactivityOutput(BaseModel):
+    is_contraindicated_or_cross_reactive: bool
+    matches: List[AllergyCrossReactivityItem] = Field(default_factory=list)
 
 
 class TriangulationService:
+    def __init__(self) -> None:
+        self.client = genai.Client(
+            vertexai=True,
+            project=settings.GCP_PROJECT_ID,
+            location=settings.GEMINI_LOCATION,
+        )
+        self.model = settings.GEMINI_MODEL
+
     @staticmethod
     def _normalize_drug_name(name: Optional[str]) -> str:
         if not name:
             return ""
-        cleaned = re.sub(r"^(tab\.?|tablet|cap\.?|capsule|syp\.?|syrup|inj\.?)\s*", "", name.strip(), flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"^(tab\.?|tablet|cap\.?|capsule|syp\.?|syrup|susp\.?|suspension|inj\.?|injection|gel|cream|oint\.?|ointment|drops?)\s*",
+            "",
+            name.strip(),
+            flags=re.IGNORECASE,
+        )
         return re.sub(r"[^a-z0-9]", "", cleaned.lower())
+
+    @staticmethod
+    def _is_meaningful_allergy(entry: str) -> bool:
+        """Filter out explicit negative statements such as 'None' or 'NKDA'."""
+        norm = re.sub(r"[^a-z\s]", "", entry.strip().lower()).strip()
+        if not norm:
+            return False
+        if norm in {"none", "nil", "na", "nkda", "nka", "no", "not known", "unknown"}:
+            return False
+        if norm.startswith(("no known", "no drug allerg", "no allerg", "no history of allerg")):
+            return False
+        return True
+
+    @staticmethod
+    def _extract_tokens(texts: List[Optional[str]]) -> List[str]:
+        tokens: List[str] = []
+        seen = set()
+        for text in texts:
+            if not text:
+                continue
+            for tok in re.findall(r"[a-zA-Z]{4,}", text.lower()):
+                if tok in GENERIC_FORMULATION_WORDS or tok in seen:
+                    continue
+                seen.add(tok)
+                tokens.append(tok)
+        return tokens
+
+    @staticmethod
+    def _is_drug_match(printed_norm: str, candidate_norm: str, allow_phonetic: bool = False) -> bool:
+        if not printed_norm or not candidate_norm:
+            return False
+        if printed_norm == candidate_norm or printed_norm in candidate_norm or candidate_norm in printed_norm:
+            return True
+        if allow_phonetic:
+            nums_a = re.findall(r"\d+", printed_norm)
+            nums_b = re.findall(r"\d+", candidate_norm)
+            if nums_a and nums_b and nums_a != nums_b:
+                return False
+            alpha_a = re.sub(r"\d+", "", printed_norm)
+            alpha_b = re.sub(r"\d+", "", candidate_norm)
+            if not alpha_a or not alpha_b:
+                return False
+            return SequenceMatcher(None, alpha_a, alpha_b).ratio() >= 0.85
+        return False
 
     @staticmethod
     def _normalize_code(value: Optional[str]) -> str:
@@ -53,18 +136,75 @@ class TriangulationService:
         return re.sub(r"\s+", "", value.strip()).upper()
 
     @staticmethod
-    def _check_expiry_status(expiry_str: Optional[str]) -> str:
-        """Check MM/YYYY expiry date against current UTC month/year."""
+    def _parse_expiry_month_year(expiry_str: Optional[str]) -> Optional[Tuple[int, int]]:
+        """Parse common pharmaceutical expiry formats (MM/YYYY, MM-YYYY, MM/YY, YYYY-MM, DD/MM/YYYY, MMM YYYY)."""
+        if not expiry_str:
+            return None
+        s = expiry_str.strip()
+
+        m = re.match(r"^(\d{1,2})[/-](\d{4})$", s)
+        if m:
+            month, year = int(m.group(1)), int(m.group(2))
+            if 1 <= month <= 12:
+                return (year, month)
+
+        m = re.match(r"^(\d{1,2})[/-](\d{2})$", s)
+        if m:
+            month, year = int(m.group(1)), 2000 + int(m.group(2))
+            if 1 <= month <= 12:
+                return (year, month)
+
+        m = re.match(r"^(\d{4})[/-](\d{1,2})$", s)
+        if m:
+            year, month = int(m.group(1)), int(m.group(2))
+            if 1 <= month <= 12:
+                return (year, month)
+
+        m = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$", s)
+        if m:
+            month, year = int(m.group(2)), int(m.group(3))
+            if 1 <= month <= 12:
+                return (year, month)
+
+        m = re.match(r"^([A-Za-z]{3})[a-z]*[\s/-]+(\d{2,4})$", s)
+        if m:
+            mon_key = m.group(1).lower()
+            if mon_key in MONTH_MAP:
+                year_raw = int(m.group(2))
+                year = 2000 + year_raw if year_raw < 100 else year_raw
+                return (year, MONTH_MAP[mon_key])
+
+        return None
+
+    def _check_expiry_status(self, expiry_str: Optional[str]) -> str:
         if not expiry_str:
             return "UNKNOWN"
-        match = re.match(r"^\s*(\d{2})/(\d{4})\s*$", expiry_str)
-        if not match:
+        parsed = self._parse_expiry_month_year(expiry_str)
+        if not parsed:
             return "UNPARSED_FORMAT"
-        exp_month, exp_year = int(match.group(1)), int(match.group(2))
         now = datetime.now(timezone.utc)
-        if (exp_year, exp_month) < (now.year, now.month):
+        if parsed < (now.year, now.month):
             return "EXPIRED"
         return "VALID_NOT_EXPIRED"
+
+    def _audio_matches_drug(
+        self,
+        audio_norm: str,
+        anchor_norm: str,
+        generic_composition: List[str],
+    ) -> Tuple[bool, str]:
+        if self._is_drug_match(anchor_norm, audio_norm, allow_phonetic=False):
+            return True, "exact"
+        if self._is_drug_match(anchor_norm, audio_norm, allow_phonetic=True):
+            return True, "phonetic_brand"
+
+        for ingredient in generic_composition:
+            ing_norm = self._normalize_drug_name(ingredient)
+            ing_alpha = re.sub(r"\d+(mg|mcg|g|ml|iu)?", "", ing_norm)
+            if len(ing_alpha) >= 4 and self._is_drug_match(ing_alpha, audio_norm, allow_phonetic=True):
+                return True, "generic_ingredient"
+
+        return False, "none"
 
     def _run_drug_name_check(
         self,
@@ -75,31 +215,58 @@ class TriangulationService:
         rx_drug = rx.extracted_data.suspected_drug_prescribed
         photo_drug = photo.extracted_data.brand_name
         audio_drug = audio.extracted_data.suspected_drug_mentioned
+        generics = photo.extracted_data.generic_composition
 
-        norm_map = {
-            "prescription_or_bill": self._normalize_drug_name(rx_drug),
-            "medicine_photo": self._normalize_drug_name(photo_drug),
-            "audio_description": self._normalize_drug_name(audio_drug),
-        }
+        rx_norm = self._normalize_drug_name(rx_drug)
+        photo_norm = self._normalize_drug_name(photo_drug)
+        audio_norm = self._normalize_drug_name(audio_drug)
+
         observed = {
             "prescription_or_bill": rx_drug,
             "medicine_photo": photo_drug,
             "audio_description": audio_drug,
         }
 
-        non_empty = {v for v in norm_map.values() if v}
-        if len(non_empty) == 1 and all(norm_map.values()):
-            check_status = "MATCHED"
-            details = "Suspected drug identity matches consistently across Prescription/Bill, Medicine Photo, and Patient Audio."
-        elif len(non_empty) == 1:
-            check_status = "PARTIAL_MATCH"
-            details = "Available sources agree on the drug name, but one source did not specify the drug name."
-        elif not non_empty:
+        if not any([rx_norm, photo_norm, audio_norm]):
             check_status = "INCOMPLETE"
             details = "Drug name missing across all compared sources."
+        elif rx_norm and photo_norm:
+            printed_match = self._is_drug_match(photo_norm, rx_norm, allow_phonetic=False) or any(
+                self._is_drug_match(self._normalize_drug_name(ing), rx_norm, allow_phonetic=False)
+                for ing in generics
+            )
+            if not printed_match:
+                check_status = "MISMATCH"
+                details = "Discrepancy detected between Prescription/Bill and Medicine Photo; immediate reviewer verification required."
+            elif not audio_norm:
+                check_status = "PARTIAL_MATCH"
+                details = "Prescription/Bill and Medicine Photo match; drug name was not specified in patient audio."
+            else:
+                audio_ok, match_kind = self._audio_matches_drug(audio_norm, photo_norm, generics)
+                if audio_ok:
+                    check_status = "MATCHED"
+                    if match_kind == "exact":
+                        details = "Suspected drug identity matches consistently across Prescription/Bill, Medicine Photo, and Patient Audio."
+                    elif match_kind == "phonetic_brand":
+                        details = "Suspected drug matches strictly between Prescription/Bill and Medicine Photo, and matches Patient Audio phonetically."
+                    else:
+                        details = "Suspected drug matches across Prescription/Bill and Medicine Photo, and Patient Audio matches the active generic ingredient."
+                else:
+                    check_status = "MISMATCH"
+                    details = "Patient audio drug name does not match printed Prescription/Bill and Medicine Photo; reviewer verification required."
         else:
-            check_status = "MISMATCH"
-            details = "Discrepancy detected in suspected drug name across documents; immediate reviewer verification required."
+            anchor = photo_norm or rx_norm
+            if anchor and audio_norm:
+                audio_ok, _ = self._audio_matches_drug(audio_norm, anchor, generics)
+                if audio_ok:
+                    check_status = "PARTIAL_MATCH"
+                    details = "Available printed source and Patient Audio agree on the drug identity, but one printed source is missing."
+                else:
+                    check_status = "MISMATCH"
+                    details = "Discrepancy detected between available printed source and Patient Audio."
+            else:
+                check_status = "PARTIAL_MATCH"
+                details = "Only one source specified a drug name; remaining sources are missing drug identity."
 
         return TriangulationCheck(
             check_name="drug_identity_3way_check",
@@ -113,7 +280,7 @@ class TriangulationService:
         self,
         rx: PrescriptionBillExtractionResponse,
         photo: MedicinePhotoExtractionResponse,
-    ) -> List[TriangulationCheck]:
+    ) -> Tuple[List[TriangulationCheck], str]:
         checks: List[TriangulationCheck] = []
 
         # Batch check
@@ -148,7 +315,13 @@ class TriangulationService:
         photo_exp = photo.extracted_data.expiry_date
         exp_validity = self._check_expiry_status(photo_exp or bill_exp)
         if bill_exp and photo_exp:
-            matched = self._normalize_code(bill_exp) == self._normalize_code(photo_exp)
+            bill_ym = self._parse_expiry_month_year(bill_exp)
+            photo_ym = self._parse_expiry_month_year(photo_exp)
+            matched = (
+                (bill_ym == photo_ym)
+                if (bill_ym and photo_ym)
+                else (self._normalize_code(bill_exp) == self._normalize_code(photo_exp))
+            )
             checks.append(
                 TriangulationCheck(
                     check_name="expiry_date_2way_check",
@@ -159,7 +332,7 @@ class TriangulationService:
                         "medicine_photo": photo_exp,
                         "shelf_life_status": exp_validity,
                     },
-                    details=f"Expiry date matches verbatim ({photo_exp}; status: {exp_validity})."
+                    details=f"Expiry date matches ({photo_exp}; status: {exp_validity})."
                     if matched
                     else "Expiry date mismatch between pharmacy invoice and medicine packaging.",
                 )
@@ -179,52 +352,162 @@ class TriangulationService:
                 )
             )
 
-        return checks
+        return checks, exp_validity
 
-    @staticmethod
+    def _evaluate_universal_allergy_contraindications(
+        self,
+        active_allergies: List[str],
+        suspect_brand: Optional[str],
+        rx_drug: Optional[str],
+        active_ingredients: List[str],
+        symptoms_str: str,
+    ) -> List[ClinicalSafetyFlag]:
+        """Dynamic, drug-agnostic allergy & cross-reactivity check (works for any medication globally)."""
+        flags: List[ClinicalSafetyFlag] = []
+        if not active_allergies or not any([suspect_brand, rx_drug, active_ingredients]):
+            return flags
+
+        composition_str = ", ".join(active_ingredients) or suspect_brand or rx_drug or "not specified"
+        payload = {
+            "known_allergies": [
+                {"index": idx, "entry": entry} for idx, entry in enumerate(active_allergies)
+            ],
+            "suspected_exposure": {
+                "brand_name": suspect_brand,
+                "prescribed_name": rx_drug,
+                "active_ingredients": active_ingredients,
+            },
+        }
+
+        try:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[
+                    "Check whether any entry in known_allergies is a direct allergy match or clinically established "
+                    "pharmacological class cross-reactivity with suspected_exposure:\n\n"
+                    f"{json.dumps(payload, indent=2)}"
+                ],
+                config=types.GenerateContentConfig(
+                    system_instruction=ALLERGY_VERIFIER_SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_schema=AllergyCrossReactivityOutput,
+                    temperature=0.0,
+                ),
+            )
+
+            if response.text:
+                parsed = AllergyCrossReactivityOutput.model_validate_json(response.text)
+                if parsed.is_contraindicated_or_cross_reactive:
+                    seen_indices = set()
+                    for item in parsed.matches:
+                        # Deterministic Guardrail: verify index exists verbatim in patient allergies
+                        if not (0 <= item.matched_allergy_index < len(active_allergies)):
+                            continue
+                        if item.matched_allergy_index in seen_indices:
+                            continue
+                        seen_indices.add(item.matched_allergy_index)
+
+                        verbatim_allergy = active_allergies[item.matched_allergy_index]
+                        flags.append(
+                            ClinicalSafetyFlag(
+                                severity="CRITICAL",
+                                flag_code="ALLERGY_CONTRAINDICATION",
+                                title=f"Known {item.pharmacological_class} Allergy vs. Suspected Drug Exposure",
+                                evidence=[
+                                    f"Medical History Allergy: {verbatim_allergy}",
+                                    f"Suspected Drug / Composition: {composition_str}",
+                                    f"Patient Audio Symptoms: {symptoms_str}",
+                                ],
+                                clinical_rationale=item.clinical_rationale,
+                            )
+                        )
+                return flags
+
+        except Exception as exc:
+            logger.warning("universal_allergy_check_fallback_triggered", error=str(exc))
+
+        # Graceful offline fallback: direct token overlap if API call transiently fails
+        drug_tokens = self._extract_tokens([suspect_brand, rx_drug, *active_ingredients])
+        for allergy_entry in active_allergies:
+            allergy_tokens = self._extract_tokens([allergy_entry])
+            for d_tok in drug_tokens:
+                if any(d_tok == a_tok or SequenceMatcher(None, d_tok, a_tok).ratio() >= 0.88 for a_tok in allergy_tokens):
+                    flags.append(
+                        ClinicalSafetyFlag(
+                            severity="CRITICAL",
+                            flag_code="ALLERGY_CONTRAINDICATION",
+                            title=f"Documented Allergy Match ({d_tok.title()}) vs. Suspected Exposure",
+                            evidence=[
+                                f"Medical History Allergy: {allergy_entry}",
+                                f"Suspected Drug / Composition: {composition_str}",
+                                f"Patient Audio Symptoms: {symptoms_str}",
+                            ],
+                            clinical_rationale=(
+                                f"Documented patient allergy directly matches suspected substance '{d_tok}'. "
+                                "High clinical plausibility for a recurrent drug hypersensitivity reaction."
+                            ),
+                        )
+                    )
+                    break
+
+        return flags
+
     def _run_clinical_safety_flags(
+        self,
         history: MedicalHistoryExtractionResponse,
         rx: PrescriptionBillExtractionResponse,
         photo: MedicinePhotoExtractionResponse,
         audio: AudioDescriptionExtractionResponse,
+        expiry_status: str,
     ) -> List[ClinicalSafetyFlag]:
         flags: List[ClinicalSafetyFlag] = []
 
-        # 1. Allergy contraindication detection
-        allergy_text = " ".join(history.extracted_data.known_allergies).lower()
-        drug_corpus = " ".join(
-            [
-                photo.extracted_data.brand_name or "",
-                rx.extracted_data.suspected_drug_prescribed or "",
-                *photo.extracted_data.generic_composition,
-            ]
-        ).lower()
+        suspect_label = (
+            photo.extracted_data.brand_name
+            or rx.extracted_data.suspected_drug_prescribed
+            or "the suspected medication"
+        )
+        symptoms_list = audio.extracted_data.reported_symptoms or []
+        symptoms_str = ", ".join(symptoms_list) if symptoms_list else "not specified"
 
-        for rule in DRUG_CLASS_CONTRAINDICATIONS:
-            allergy_hit = next((kw for kw in rule["allergy_keywords"] if kw in allergy_text), None)
-            drug_hit = next((kw for kw in rule["drug_keywords"] if kw in drug_corpus), None)
-            if allergy_hit and drug_hit:
-                flags.append(
-                    ClinicalSafetyFlag(
-                        severity="CRITICAL",
-                        flag_code="ALLERGY_CONTRAINDICATION",
-                        title=f"Known {rule['class_name']} Allergy vs. Suspected Drug Exposure",
-                        evidence=[
-                            f"Medical History Allergy: {history.extracted_data.known_allergies[0]}",
-                            f"Medicine Photo Composition: {', '.join(photo.extracted_data.generic_composition)}",
-                            f"Patient Audio Symptoms: {', '.join(audio.extracted_data.reported_symptoms)}",
-                        ],
-                        clinical_rationale=(
-                            f"Patient has documented {rule['class_name']} sensitivity ('{allergy_hit}'), "
-                            f"yet was exposed to a drug containing '{drug_hit}'. High clinical plausibility "
-                            f"for an immune-mediated hypersensitivity adverse drug reaction."
-                        ),
-                    )
+        # 1. Universal Drug-Agnostic Allergy & Cross-Reactivity Check
+        active_allergies = [
+            a for a in (history.extracted_data.known_allergies or []) if self._is_meaningful_allergy(a)
+        ]
+        flags.extend(
+            self._evaluate_universal_allergy_contraindications(
+                active_allergies=active_allergies,
+                suspect_brand=photo.extracted_data.brand_name,
+                rx_drug=rx.extracted_data.suspected_drug_prescribed,
+                active_ingredients=photo.extracted_data.generic_composition,
+                symptoms_str=symptoms_str,
+            )
+        )
+
+        # 2. Expired Medication Exposure Check (Universal)
+        if expiry_status == "EXPIRED":
+            exp_val = photo.extracted_data.expiry_date or rx.extracted_data.expiry_date_on_bill
+            flags.append(
+                ClinicalSafetyFlag(
+                    severity="HIGH",
+                    flag_code="EXPIRED_MEDICATION_EXPOSURE",
+                    title="Suspected Exposure to Expired Medication",
+                    evidence=[
+                        f"Suspected Drug: {suspect_label}",
+                        f"Documented Expiry Date: {exp_val} (Status: EXPIRED)",
+                    ],
+                    clinical_rationale=(
+                        f"{suspect_label} appears to be past its labeled expiry date ({exp_val}). "
+                        "Evaluate for product degradation, reduced therapeutic efficacy, or quality-related adverse events."
+                    ),
                 )
+            )
 
-        # 2. Hypersensitivity & Hepatic lab safety correlates
+        # 3. Universal Clinical Pathology / Organ-Safety Signals (drug-agnostic biomarkers)
+        abnormal_labs = history.extracted_data.abnormal_labs or []
+
         eosinophil_labs = [
-            lab for lab in history.extracted_data.abnormal_labs
+            lab for lab in abnormal_labs
             if "eosinophil" in lab.test_name.lower() and (lab.flag or "").upper() == "HIGH"
         ]
         if eosinophil_labs:
@@ -233,18 +516,21 @@ class TriangulationService:
                 ClinicalSafetyFlag(
                     severity="HIGH",
                     flag_code="HYPERSENSITIVITY_LAB_CORRELATE",
-                    title="Elevated Eosinophils Correlating with Cutaneous Reaction",
+                    title="Elevated Eosinophils Correlating with Reported Adverse Reaction",
                     evidence=[
                         f"Lab Result: {lab.test_name} = {lab.value} {lab.unit or ''} (Ref: {lab.reference_range}, Flag: {lab.flag})",
-                        f"Reported Symptoms: {', '.join(audio.extracted_data.reported_symptoms)}",
+                        f"Reported Symptoms: {symptoms_str}",
                     ],
-                    clinical_rationale="Peripheral eosinophilia combined with generalized rash and intense itching supports a drug hypersensitivity reaction.",
+                    clinical_rationale=(
+                        f"Peripheral eosinophilia alongside reported symptoms ({symptoms_str}) following "
+                        f"{suspect_label} exposure supports a drug-induced hypersensitivity reaction."
+                    ),
                 )
             )
 
         hepatic_labs = [
-            lab for lab in history.extracted_data.abnormal_labs
-            if any(k in lab.test_name.lower() for k in ["alt", "sgpt", "ast", "sgot", "bilirubin"])
+            lab for lab in abnormal_labs
+            if any(k in lab.test_name.lower() for k in ["alt", "sgpt", "ast", "sgot", "bilirubin", "alp", "alkaline phosphatase", "ggt"])
             and (lab.flag or "").upper() == "HIGH"
         ]
         if hepatic_labs:
@@ -252,14 +538,61 @@ class TriangulationService:
                 ClinicalSafetyFlag(
                     severity="HIGH",
                     flag_code="HEPATIC_ENZYME_ELEVATION",
-                    title="Elevated Liver Transaminases Detected",
+                    title="Elevated Liver Function Markers Detected",
                     evidence=[
                         f"{lab.test_name}: {lab.value} {lab.unit or ''} (Ref: {lab.reference_range}, Flag: {lab.flag})"
                         for lab in hepatic_labs
                     ],
                     clinical_rationale=(
-                        "Elevated baseline/concurrent ALT/AST noted. Amoxicillin-Clavulanate carries a known "
-                        "risk of drug-induced liver injury (DILI); liver function follow-up is warranted."
+                        f"Elevated baseline/concurrent hepatic markers noted alongside {suspect_label} exposure. "
+                        "Evaluate for potential drug-induced liver injury (DILI); liver function follow-up is warranted."
+                    ),
+                )
+            )
+
+        renal_labs = [
+            lab for lab in abnormal_labs
+            if (
+                any(k in lab.test_name.lower() for k in ["creatinine", "bun", "urea"])
+                and (lab.flag or "").upper() == "HIGH"
+            )
+            or ("egfr" in lab.test_name.lower() and (lab.flag or "").upper() == "LOW")
+        ]
+        if renal_labs:
+            flags.append(
+                ClinicalSafetyFlag(
+                    severity="HIGH",
+                    flag_code="RENAL_FUNCTION_ABNORMALITY",
+                    title="Abnormal Renal Function Markers Detected",
+                    evidence=[
+                        f"{lab.test_name}: {lab.value} {lab.unit or ''} (Ref: {lab.reference_range}, Flag: {lab.flag})"
+                        for lab in renal_labs
+                    ],
+                    clinical_rationale=(
+                        f"Abnormal renal markers noted alongside {suspect_label} exposure. "
+                        "Evaluate for potential drug-induced nephrotoxicity or impaired renal drug clearance."
+                    ),
+                )
+            )
+
+        cytopenia_labs = [
+            lab for lab in abnormal_labs
+            if any(k in lab.test_name.lower() for k in ["wbc", "white blood", "neutrophil", "anc", "platelet", "hemoglobin", "hb"])
+            and (lab.flag or "").upper() == "LOW"
+        ]
+        if cytopenia_labs:
+            flags.append(
+                ClinicalSafetyFlag(
+                    severity="HIGH",
+                    flag_code="HEMATOLOGIC_CYTOPENIA_SIGNAL",
+                    title="Decreased Hematologic Cell Counts Detected",
+                    evidence=[
+                        f"{lab.test_name}: {lab.value} {lab.unit or ''} (Ref: {lab.reference_range}, Flag: {lab.flag})"
+                        for lab in cytopenia_labs
+                    ],
+                    clinical_rationale=(
+                        f"Low hematologic parameters noted alongside {suspect_label} exposure. "
+                        "Evaluate for potential drug-induced cytopenia (e.g., neutropenia, thrombocytopenia, or anemia)."
                     ),
                 )
             )
@@ -267,17 +600,18 @@ class TriangulationService:
         return flags
 
     def triangulate_patient_case(self, patient_id: str) -> TriangulatedCaseResponse:
-        """Load all 4 extracted JSONs from GCS and run deterministic cross-document triangulation."""
+        """Load all 4 extracted JSONs from GCS and run universal cross-document triangulation."""
         history = gemini_extraction_service.get_saved_medical_history(patient_id)
         rx = gemini_extraction_service.get_saved_prescription_bill(patient_id)
         photo = gemini_extraction_service.get_saved_medicine_photo(patient_id)
         audio = gemini_extraction_service.get_saved_audio_description(patient_id)
 
+        batch_expiry_checks, expiry_status = self._run_batch_and_expiry_checks(rx, photo)
         checks: List[TriangulationCheck] = [
             self._run_drug_name_check(rx, photo, audio),
-            *self._run_batch_and_expiry_checks(rx, photo),
+            *batch_expiry_checks,
         ]
-        safety_flags = self._run_clinical_safety_flags(history, rx, photo, audio)
+        safety_flags = self._run_clinical_safety_flags(history, rx, photo, audio, expiry_status)
 
         doc_statuses: Dict[str, str] = {
             "medical_history": history.verification_report.confidence_status if history.verification_report else "UNKNOWN",
@@ -354,7 +688,7 @@ class TriangulationService:
         return TriangulatedCaseResponse.model_validate_json(raw_json)
 
     def run_full_extraction_pipeline(self, patient_id: str) -> TriangulatedCaseResponse:
-        """Orchestrate Steps 1-4 extraction followed by 4-way deterministic triangulation."""
+        """Orchestrate Steps 1-4 extraction followed by 4-way triangulation."""
         gemini_extraction_service.extract_medical_history(patient_id)
         gemini_extraction_service.extract_prescription_bill(patient_id)
         gemini_extraction_service.extract_medicine_photo(patient_id)
