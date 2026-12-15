@@ -9,7 +9,13 @@ from app.schemas.document import (
     PatientBundleUploadResponse,
 )
 from app.services.gcs_service import gcs_service
-from app.services.model_armor_service import MAX_DIRECT_PDF_BYTES, screen_pdf_bytes, screen_user_text
+from app.services.model_armor_service import (
+    MAX_DIRECT_IMAGE_BYTES,
+    MAX_DIRECT_PDF_BYTES,
+    screen_image_bytes,
+    screen_pdf_bytes,
+    screen_user_text,
+)
 from app.services.speech_service import MAX_AUDIO_BYTES, transcribe_audio_bytes
 from app.utils.exceptions import AppException
 
@@ -76,6 +82,35 @@ async def upload_patient_documents(
                         message=detail_dict.get("message", "Audio validation failed."),
                         status_code=exc.status_code,
                         error_code=detail_dict.get("error", "AUDIO_VALIDATION_ERROR"),
+                        details={**detail_dict, "document_type": doc_type.value, "filename": filename},
+                    )
+                raise
+
+        # Checkpoint 1 (Image): Screen medicine_photo bytes via Model Armor ('us') before GCS
+        if doc_type == DocumentType.MEDICINE_PHOTO:
+            if len(content) > MAX_DIRECT_IMAGE_BYTES:
+                raise AppException(
+                    message=f"Image '{filename}' exceeds the maximum allowed size of 3.99 MB. Please compress and re-upload.",
+                    status_code=413,
+                    error_code="IMAGE_SIZE_LIMIT_EXCEEDED",
+                    details={"document_type": doc_type.value, "filename": filename, "file_size_bytes": len(content), "max_size_bytes": MAX_DIRECT_IMAGE_BYTES},
+                )
+            try:
+                screen_image_bytes(image_bytes=content, context=f"upload_{doc_type.value}", block_on_match=True)
+            except HTTPException as exc:
+                detail_dict = exc.detail if isinstance(exc.detail, dict) else {"reason": str(exc.detail)}
+                if exc.status_code == 422:
+                    raise AppException(
+                        message=f"Image '{doc_type.value}' was blocked by Responsible AI security screening.",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        error_code="MODEL_ARMOR_SAFETY_VIOLATION",
+                        details={**detail_dict, "document_type": doc_type.value, "filename": filename},
+                    )
+                if exc.status_code in (400, 413):
+                    raise AppException(
+                        message=detail_dict.get("message", "Image validation failed."),
+                        status_code=exc.status_code,
+                        error_code=detail_dict.get("error", "IMAGE_VALIDATION_ERROR"),
                         details={**detail_dict, "document_type": doc_type.value, "filename": filename},
                     )
                 raise

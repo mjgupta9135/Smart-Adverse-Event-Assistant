@@ -1,3 +1,4 @@
+from app.services.model_armor_service import screen_image_bytes
 from app.services.speech_service import transcribe_audio_bytes
 import os
 from fastapi import APIRouter, File, HTTPException, UploadFile
@@ -83,3 +84,20 @@ async def screen_audio_endpoint(
 
     result = screen_user_text(text=transcript, context=context, block_on_match=True)
     return {"filename": file.filename, "transcript": transcript, "safety": result}
+
+
+@router.post("/screen-image", response_model=SafetyScreenResult)
+async def screen_image_endpoint(
+    file: UploadFile = File(...),
+    context: str = "manual_image_test",
+):
+    """Screen an uploaded JPEG/PNG/BMP image directly using Model Armor ('us' image template)."""
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+
+    return screen_image_bytes(
+        image_bytes=image_bytes,
+        context=context,
+        block_on_match=True,
+    )

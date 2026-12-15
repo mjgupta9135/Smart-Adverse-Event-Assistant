@@ -422,3 +422,104 @@ def screen_model_output(
             context=context,
             template_used=template_name,
         )
+
+MAX_DIRECT_IMAGE_BYTES = 3_990_000  # Strict 3.99 MB cap (< 4 MB Model Armor limit)
+
+
+def _is_supported_image_bytes(data: bytes) -> bool:
+    return (
+        data.startswith(b"\xff\xd8\xff")          # JPEG
+        or data.startswith(b"\x89PNG\r\n\x1a\n")  # PNG
+        or data.startswith(b"BM")                    # BMP
+    )
+
+
+def screen_image_bytes(
+    image_bytes: bytes,
+    context: str = "uploaded_image",
+    block_on_match: bool = True,
+) -> SafetyScreenResult:
+    """Screen standalone JPEG/PNG/BMP bytes (<= 3.99 MB) via dedicated 'us' Model Armor image template."""
+    from google.api_core.exceptions import InvalidArgument
+
+    enabled, project_id, _, _, fail_closed = _get_armor_config()
+    img_location = os.getenv("MODEL_ARMOR_IMAGE_LOCATION", "us")
+    img_template_id = os.getenv("MODEL_ARMOR_IMAGE_TEMPLATE_ID", "pv-safety-image-template")
+    template_name = f"projects/{project_id}/locations/{img_location}/templates/{img_template_id}"
+
+    if not enabled or not image_bytes:
+        return SafetyScreenResult(
+            is_safe=True,
+            match_state="SKIPPED",
+            context=context,
+            template_used=template_name,
+        )
+
+    if len(image_bytes) > MAX_DIRECT_IMAGE_BYTES:
+        logger.warning("Model Armor image rejected (size > 3.99 MB) | context=%s | size=%d", context, len(image_bytes))
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "error": "IMAGE_SIZE_LIMIT_EXCEEDED",
+                "message": "Image exceeds the maximum allowed size of 3.99 MB for security screening.",
+                "context": context,
+                "file_size_bytes": len(image_bytes),
+                "max_size_bytes": MAX_DIRECT_IMAGE_BYTES,
+            },
+        )
+
+    if not _is_supported_image_bytes(image_bytes):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "UNSUPPORTED_IMAGE_FORMAT",
+                "message": "Only JPEG, PNG, and BMP images are supported for security screening.",
+                "context": context,
+            },
+        )
+
+    try:
+        client = _get_armor_client(img_location)
+        request = modelarmor_v1.SanitizeUserPromptRequest(
+            name=template_name,
+            user_prompt_data=modelarmor_v1.DataItem(
+                byte_item=modelarmor_v1.ByteDataItem(
+                    byte_data_type=modelarmor_v1.ByteDataItem.ByteItemType.IMAGE,
+                    byte_data=image_bytes,
+                )
+            ),
+        )
+        response = client.sanitize_user_prompt(request=request)
+        return _evaluate_result(
+            response=response,
+            response_cls=modelarmor_v1.SanitizeUserPromptResponse,
+            context=context,
+            template_name=template_name,
+            block_on_match=block_on_match,
+            fail_closed=fail_closed,
+            allow_sdp_in_clinical_input=True,
+        )
+    except HTTPException:
+        raise
+    except InvalidArgument as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "INVALID_IMAGE_CONTENT",
+                "message": f"Image could not be decoded for security screening: {exc}",
+                "context": context,
+            },
+        )
+    except Exception as exc:
+        logger.error("Model Armor image screen failed (%s): %s", context, redact_phi_for_logs(str(exc)))
+        if fail_closed:
+            raise HTTPException(
+                status_code=503,
+                detail="Image safety screening service temporarily unavailable (fail-closed policy).",
+            )
+        return SafetyScreenResult(
+            is_safe=True,
+            match_state="FAIL_OPEN_BYPASSED",
+            context=context,
+            template_used=template_name,
+        )
