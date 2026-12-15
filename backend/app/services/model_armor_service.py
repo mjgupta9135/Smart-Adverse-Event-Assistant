@@ -336,6 +336,18 @@ def screen_pdf_bytes(
             },
         )
 
+    if not pdf_bytes.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "INVALID_PDF_FORMAT",
+                "message": "Uploaded file is not a valid PDF document.",
+                "context": context,
+            },
+        )
+
+    from google.api_core.exceptions import InvalidArgument
+
     try:
         client = _get_armor_client(location)
         request = modelarmor_v1.SanitizeUserPromptRequest(
@@ -359,6 +371,15 @@ def screen_pdf_bytes(
         )
     except HTTPException:
         raise
+    except InvalidArgument as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "INVALID_PDF_CONTENT",
+                "message": f"PDF could not be parsed for security screening: {exc}",
+                "context": context,
+            },
+        )
     except Exception as exc:
         logger.error("Model Armor PDF screen failed (%s): %s", context, redact_phi_for_logs(str(exc)))
         if fail_closed:

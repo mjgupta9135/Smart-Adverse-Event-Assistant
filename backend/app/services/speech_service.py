@@ -43,6 +43,30 @@ def transcribe_audio_bytes(audio_bytes: bytes, filename: str = "audio") -> str:
             },
         )
 
+    def _is_supported_audio_bytes(data: bytes) -> bool:
+        return (
+            data.startswith(b"ID3")
+            or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)
+            or (data.startswith(b"RIFF") and data[8:12] == b"WAVE")
+            or data.startswith(b"fLaC")
+            or data.startswith(b"OggS")
+            or data.startswith(b"\x1a\x45\xdf\xa3")
+            or (len(data) >= 12 and data[4:8] == b"ftyp")
+            or data.startswith(b"#!AMR")
+            or (data.startswith(b"FORM") and data[8:12] in (b"AIFF", b"AIFC"))
+            or data.startswith(b"caff")
+        )
+
+    if not _is_supported_audio_bytes(audio_bytes):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "INVALID_AUDIO_FORMAT",
+                "message": "Uploaded file is not a valid supported audio recording.",
+                "filename": filename,
+            },
+        )
+
     location = os.getenv("STT_LOCATION", "us-central1")
     model = os.getenv("STT_MODEL", "chirp_2")
 
@@ -62,7 +86,18 @@ def transcribe_audio_bytes(audio_bytes: bytes, filename: str = "audio") -> str:
             config=config,
             content=audio_bytes,
         )
-        response = client.recognize(request=request)
+        import time
+        from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
+
+        response = None
+        for attempt in range(2):
+            try:
+                response = client.recognize(request=request)
+                break
+            except (ServiceUnavailable, DeadlineExceeded):
+                if attempt == 1:
+                    raise
+                time.sleep(0.5)
         parts = [
             r.alternatives[0].transcript.strip()
             for r in response.results

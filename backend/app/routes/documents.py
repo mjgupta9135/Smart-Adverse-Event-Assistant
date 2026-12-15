@@ -152,6 +152,22 @@ async def upload_patient_documents(
                             "filename": filename,
                         },
                     )
+                if exc.status_code in (400, 413):
+                    detail_dict = (
+                        exc.detail
+                        if isinstance(exc.detail, dict)
+                        else {"reason": str(exc.detail)}
+                    )
+                    raise AppException(
+                        message=detail_dict.get("message", "PDF validation failed."),
+                        status_code=exc.status_code,
+                        error_code=detail_dict.get("error", "PDF_VALIDATION_ERROR"),
+                        details={
+                            **detail_dict,
+                            "document_type": doc_type.value,
+                            "filename": filename,
+                        },
+                    )
                 raise AppException(
                     message=str(exc.detail),
                     status_code=exc.status_code,
