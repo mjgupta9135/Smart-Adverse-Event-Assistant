@@ -21,6 +21,7 @@ from app.schemas.extraction import (
 )
 from app.services.gcs_service import gcs_service
 from app.services.gemini_service import gemini_extraction_service
+from app.services.model_armor_service import screen_structured_payload
 from app.utils.logger import get_logger
 
 logger = get_logger("triangulation_service")
@@ -605,6 +606,22 @@ class TriangulationService:
         rx = gemini_extraction_service.get_saved_prescription_bill(patient_id)
         photo = gemini_extraction_service.get_saved_medicine_photo(patient_id)
         audio = gemini_extraction_service.get_saved_audio_description(patient_id)
+
+        # Checkpoint 2: Per-field parallel screening of audio & extracted docs before Gemini reasoning
+        screen_structured_payload(
+            payload=audio.extracted_data.model_dump(exclude_none=True),
+            context=f"triangulation_audio_{patient_id}",
+            block_on_match=True,
+        )
+        screen_structured_payload(
+            payload={
+                "medical_history": history.extracted_data.model_dump(exclude_none=True),
+                "prescription_or_bill": rx.extracted_data.model_dump(exclude_none=True),
+                "medicine_photo": photo.extracted_data.model_dump(exclude_none=True),
+            },
+            context=f"triangulation_docs_{patient_id}",
+            block_on_match=True,
+        )
 
         batch_expiry_checks, expiry_status = self._run_batch_and_expiry_checks(rx, photo)
         checks: List[TriangulationCheck] = [

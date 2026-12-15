@@ -1,5 +1,5 @@
 from typing import Optional
-from fastapi import APIRouter, File, UploadFile, status
+from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from fastapi.responses import Response
 
 from app.schemas.document import (
@@ -9,6 +9,8 @@ from app.schemas.document import (
     PatientBundleUploadResponse,
 )
 from app.services.gcs_service import gcs_service
+from app.services.model_armor_service import MAX_DIRECT_PDF_BYTES, screen_pdf_bytes, screen_user_text
+from app.services.speech_service import MAX_AUDIO_BYTES, transcribe_audio_bytes
 from app.utils.exceptions import AppException
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -44,10 +46,87 @@ async def upload_patient_documents(
     files_payload = {}
     for doc_type, upload in provided.items():
         content = await upload.read()
+        filename = upload.filename or f"{doc_type.value}_file"
+        content_type = upload.content_type or "application/octet-stream"
+
+        # Checkpoint 1 (Audio): Transcribe via Cloud STT v2 & screen via Model Armor before GCS
+        if doc_type == DocumentType.AUDIO_DESCRIPTION:
+            if len(content) > MAX_AUDIO_BYTES:
+                raise AppException(
+                    message=f"Audio '{filename}' exceeds the maximum allowed size of 9.5 MB.",
+                    status_code=413,
+                    error_code="AUDIO_SIZE_LIMIT_EXCEEDED",
+                    details={"document_type": doc_type.value, "filename": filename, "file_size_bytes": len(content), "max_size_bytes": MAX_AUDIO_BYTES},
+                )
+            try:
+                transcript = transcribe_audio_bytes(audio_bytes=content, filename=filename)
+                if transcript:
+                    screen_user_text(text=transcript, context=f"upload_{doc_type.value}", block_on_match=True)
+            except HTTPException as exc:
+                detail_dict = exc.detail if isinstance(exc.detail, dict) else {"reason": str(exc.detail)}
+                if exc.status_code == 422:
+                    raise AppException(
+                        message=f"Audio '{doc_type.value}' was blocked by Responsible AI security screening.",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        error_code="MODEL_ARMOR_SAFETY_VIOLATION",
+                        details={**detail_dict, "document_type": doc_type.value, "filename": filename},
+                    )
+                if exc.status_code in (400, 413):
+                    raise AppException(
+                        message=detail_dict.get("message", "Audio validation failed."),
+                        status_code=exc.status_code,
+                        error_code=detail_dict.get("error", "AUDIO_VALIDATION_ERROR"),
+                        details={**detail_dict, "document_type": doc_type.value, "filename": filename},
+                    )
+                raise
+
+        # Checkpoint 1: Screen PDF bytes via Model Armor before writing to GCS
+        if content_type == "application/pdf" or filename.lower().endswith(".pdf"):
+            if len(content) > MAX_DIRECT_PDF_BYTES:
+                raise AppException(
+                    message=f"PDF '{filename}' exceeds the maximum allowed size of 3.99 MB. Please compress and re-upload.",
+                    status_code=413,
+                    error_code="PDF_SIZE_LIMIT_EXCEEDED",
+                    details={
+                        "document_type": doc_type.value,
+                        "filename": filename,
+                        "file_size_bytes": len(content),
+                        "max_size_bytes": MAX_DIRECT_PDF_BYTES,
+                    },
+                )
+            try:
+                screen_pdf_bytes(
+                    pdf_bytes=content,
+                    context=f"upload_{doc_type.value}",
+                    block_on_match=True,
+                )
+            except HTTPException as exc:
+                if exc.status_code == 422:
+                    detail_dict = (
+                        exc.detail
+                        if isinstance(exc.detail, dict)
+                        else {"reason": str(exc.detail)}
+                    )
+                    raise AppException(
+                        message=f"Document '{doc_type.value}' was blocked by Responsible AI security screening.",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        error_code="MODEL_ARMOR_SAFETY_VIOLATION",
+                        details={
+                            **detail_dict,
+                            "document_type": doc_type.value,
+                            "filename": filename,
+                        },
+                    )
+                raise AppException(
+                    message=str(exc.detail),
+                    status_code=exc.status_code,
+                    error_code="MODEL_ARMOR_UNAVAILABLE",
+                )
+
         files_payload[doc_type] = (
-            upload.filename or f"{doc_type.value}_file",
+            filename,
             content,
-            upload.content_type or "application/octet-stream",
+            content_type,
         )
 
     patient_id, uploaded_docs = gcs_service.upload_patient_bundle(files_payload)

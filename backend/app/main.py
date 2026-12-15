@@ -10,6 +10,7 @@ from app.routes.documents import router as documents_router
 from app.routes.extraction import router as extraction_router
 
 from app.routes import assessment
+from app.routes import safety
 
 
 
@@ -65,3 +66,4 @@ app.include_router(
 )
 app.include_router(extraction_router, prefix="/api/v1")
 app.include_router(assessment.router, prefix="/api/v1")
+app.include_router(safety.router)

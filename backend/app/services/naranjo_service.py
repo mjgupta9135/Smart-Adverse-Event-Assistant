@@ -18,6 +18,7 @@ from app.schemas.assessment import (
 from app.services.gcs_service import gcs_service
 from app.services.gemini_service import gemini_extraction_service
 from app.services.triangulation_service import triangulation_service
+from app.services.model_armor_service import screen_structured_payload
 from app.utils.exceptions import AppException
 from app.utils.logger import get_logger
 
@@ -145,6 +146,13 @@ class NaranjoAssessmentService:
             "patient_audio_english_translation": audio.extracted_data.english_translation,
             "outcome_or_recovery_status": audio.extracted_data.outcome_or_recovery_status,
         }
+
+        # Checkpoint 3: Screen consolidated case bundle via Model Armor before Gemini Naranjo reasoning
+        screen_structured_payload(
+            payload=evidence_bundle,
+            context=f"naranjo_input_{patient_id}",
+            block_on_match=True,
+        )
 
         prompt = (
             "Evaluate the following verified pharmacovigilance case against these exact 10 Naranjo Algorithm questions:\n\n"

@@ -23,6 +23,7 @@ from app.services.gemini_service import gemini_extraction_service
 from app.services.naranjo_service import naranjo_assessment_service
 from app.services.triangulation_service import triangulation_service
 from app.services.triage_service import clinical_triage_service
+from app.services.model_armor_service import screen_model_output, screen_structured_payload
 from app.utils.exceptions import AppException
 from app.utils.logger import get_logger
 
@@ -104,6 +105,13 @@ class ICSRDraftService:
             },
         }
 
+        # Checkpoint 3: Screen consolidated case bundle via Model Armor before Gemini ICSR narrative drafting
+        screen_structured_payload(
+            payload=evidence_bundle,
+            context=f"icsr_input_{patient_id}",
+            block_on_match=True,
+        )
+
         prompt = (
             "Draft the ICH E2B(R3) Section H.1 case narrative, Section E adverse event terms, "
             "targeted follow-up questions, and safety physician action items strictly from this verified case bundle:\n\n"
@@ -164,6 +172,20 @@ class ICSRDraftService:
             narrative=llm_output.case_narrative,
             drug_brand=summary.suspected_drug_brand,
             batch_number=summary.batch_number,
+        )
+
+        # Checkpoint 4: Screen Gemini-generated Section H.1 narrative and action items before saving to GCS
+        icsr_output_text = "\n".join(
+            [
+                llm_output.case_narrative,
+                *llm_output.recommended_follow_up_questions,
+                *llm_output.reviewer_action_items,
+            ]
+        )
+        screen_model_output(
+            text=icsr_output_text,
+            context=f"icsr_output_{patient_id}",
+            block_on_match=True,
         )
 
         timeline_hint = (

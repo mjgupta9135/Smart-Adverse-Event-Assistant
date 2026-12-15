@@ -18,6 +18,7 @@ from app.services.gcs_service import gcs_service
 from app.services.gemini_service import gemini_extraction_service
 from app.services.naranjo_service import naranjo_assessment_service
 from app.services.triangulation_service import triangulation_service
+from app.services.model_armor_service import screen_model_output, screen_structured_payload
 from app.utils.exceptions import AppException
 from app.utils.logger import get_logger
 
@@ -133,6 +134,13 @@ class ClinicalTriageService:
             "prior_naranjo_assessment": naranjo_summary,
         }
 
+        # Checkpoint 3: Screen consolidated case bundle via Model Armor before Gemini triage reasoning
+        screen_structured_payload(
+            payload=evidence_bundle,
+            context=f"triage_input_{patient_id}",
+            block_on_match=True,
+        )
+
         prompt = (
             "Perform a WHO-UMC causality assessment and ICH E2A seriousness & urgency triage on this verified "
             "pharmacovigilance case bundle:\n\n"
@@ -183,6 +191,17 @@ class ClinicalTriageService:
             llm_output=llm_output,
             outcome_or_recovery_status=audio.extracted_data.outcome_or_recovery_status,
             critical_flags_count=critical_flags_count,
+        )
+
+        # Checkpoint 4: Screen Gemini-generated triage rationale and clinical note before saving to GCS
+        triage_output_text = (
+            f"WHO-UMC Rationale: {who_result.rationale}\n"
+            f"Clinical Triage Note: {ser_result.clinical_triage_note}"
+        )
+        screen_model_output(
+            text=triage_output_text,
+            context=f"triage_output_{patient_id}",
+            block_on_match=True,
         )
 
         result = ClinicalTriageResponse(
