@@ -8,6 +8,19 @@ const DEMO_ACCOUNTS = {
   admin: { email: "admin@smartpv.test", password: "TestPass123!" },
 };
 
+const DEPARTMENTS = [
+  "Cardiology",
+  "Dermatology",
+  "Neurology",
+  "Gastroenterology",
+  "Pulmonology",
+  "Endocrinology",
+  "Nephrology",
+  "Oncology",
+  "Immunology & Allergy",
+  "General Medicine",
+];
+
 export default function AuthPage({ mode, initialRole = "patient", onSwitchMode, onBackHome, onAuthSuccess }) {
   const [role, setRole] = useState(initialRole);
   const [fullName, setFullName] = useState("");
@@ -57,7 +70,7 @@ export default function AuthPage({ mode, initialRole = "patient", onSwitchMode, 
           setLoading(false);
           return;
         }
-        onAuthSuccess({ token: fb.idToken, profile });
+        onAuthSuccess({ token: fb.idToken, refreshToken: fb.refreshToken, profile });
       } else {
         if (!fullName.trim()) {
           throw new Error("Please enter your full name.");
@@ -66,13 +79,22 @@ export default function AuthPage({ mode, initialRole = "patient", onSwitchMode, 
         const profile = await apiFetch("/api/v1/auth/sync-profile", {
           method: "POST",
           token: fb.idToken,
-          body: { full_name: fullName.trim(), email: email.trim() },
+          body: {
+            full_name: fullName.trim(),
+            email: email.trim(),
+            requested_role: role,
+            requested_department: role === "doctor" ? department : null,
+          },
         });
         if (role === "patient") {
-          onAuthSuccess({ token: fb.idToken, profile });
+          onAuthSuccess({ token: fb.idToken, refreshToken: fb.refreshToken, profile });
+        } else if (role === "doctor") {
+          setInfo(
+            `Doctor account created for ${profile.email} (${department}). Your profile is now pending Admin verification. Once verified by an Admin, you can log in and review assigned cases.`
+          );
         } else {
           setInfo(
-            `Account created (${profile.email}). For RBAC security, new ${role.toUpperCase()} accounts start as Patient until an Admin assigns the ${role.toUpperCase()} role${role === "doctor" ? ` (${department})` : ""} in the Admin Portal. You can log in now as Patient or sign in with the seeded ${role} demo account.`
+            `Account created (${profile.email}). New Admin accounts require an existing Admin to grant Admin privileges in the Admin Portal.`
           );
         }
       }
@@ -161,13 +183,12 @@ export default function AuthPage({ mode, initialRole = "patient", onSwitchMode, 
 
             {!isLogin && role === "doctor" && (
               <div className="field">
-                <label>Requested Clinical Department</label>
-                <input
-                  type="text"
-                  value={department}
-                  onChange={(e) => setDepartment(e.target.value)}
-                  placeholder="Cardiology"
-                />
+                <label>Clinical Department</label>
+                <select value={department} onChange={(e) => setDepartment(e.target.value)}>
+                  {DEPARTMENTS.map((dept) => (
+                    <option key={dept} value={dept}>{dept}</option>
+                  ))}
+                </select>
               </div>
             )}
 

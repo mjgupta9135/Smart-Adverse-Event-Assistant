@@ -1,3 +1,6 @@
+export const SESSION_KEY = "smart_pv_session_v1";
+export const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
 const FIREBASE_API_KEY = import.meta.env.VITE_FIREBASE_WEB_API_KEY || "";
 
 function extractErrorMessage(data, fallback) {
@@ -30,7 +33,12 @@ export async function firebaseSignIn(email, password) {
   if (!res.ok) {
     throw new Error(extractErrorMessage(data, "Invalid email or password."));
   }
-  return { idToken: data.idToken, uid: data.localId, email: data.email };
+  return {
+    idToken: data.idToken,
+    refreshToken: data.refreshToken,
+    uid: data.localId,
+    email: data.email,
+  };
 }
 
 export async function firebaseSignUp(email, password) {
@@ -49,12 +57,57 @@ export async function firebaseSignUp(email, password) {
   if (!res.ok) {
     throw new Error(extractErrorMessage(data, "Sign up failed."));
   }
-  return { idToken: data.idToken, uid: data.localId, email: data.email };
+  return {
+    idToken: data.idToken,
+    refreshToken: data.refreshToken,
+    uid: data.localId,
+    email: data.email,
+  };
 }
 
-export async function apiFetch(path, { method = "GET", token, body, isFormData = false } = {}) {
+export async function firebaseRefreshToken(refreshToken) {
+  if (!FIREBASE_API_KEY || !refreshToken) {
+    throw new Error("Missing refresh token.");
+  }
+  const res = await fetch(`/_securetoken/v1/token?key=${FIREBASE_API_KEY}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+    }).toString(),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.id_token) {
+    throw new Error(extractErrorMessage(data, "Session expired. Please log in again."));
+  }
+  return {
+    idToken: data.id_token,
+    refreshToken: data.refresh_token || refreshToken,
+  };
+}
+
+async function getActiveSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw);
+    if (s.expiresAt && Date.now() > s.expiresAt) {
+      localStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    return s;
+  } catch {
+    return null;
+  }
+}
+
+export async function apiFetch(path, { method = "GET", token, body, isFormData = false, _retried = false } = {}) {
+  const session = await getActiveSession();
+  const activeToken = session?.token || token;
+
   const headers = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (activeToken) headers["X-Firebase-Token"] = activeToken;
   if (body && !isFormData) headers["Content-Type"] = "application/json";
 
   const res = await fetch(path, {
@@ -62,6 +115,23 @@ export async function apiFetch(path, { method = "GET", token, body, isFormData =
     headers,
     body: body ? (isFormData ? body : JSON.stringify(body)) : undefined,
   });
+
+  // Silently refresh 1-hour Firebase token if still within the 24-hour session window
+  if (
+    res.status === 401 &&
+    !_retried &&
+    session?.refreshToken &&
+    (!session.expiresAt || Date.now() < session.expiresAt)
+  ) {
+    try {
+      const refreshed = await firebaseRefreshToken(session.refreshToken);
+      const updated = { ...session, token: refreshed.idToken, refreshToken: refreshed.refreshToken };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(updated));
+      return apiFetch(path, { method, token: refreshed.idToken, body, isFormData, _retried: true });
+    } catch {
+      localStorage.removeItem(SESSION_KEY);
+    }
+  }
 
   const contentType = res.headers.get("content-type") || "";
   const payload = contentType.includes("application/json") ? await res.json() : await res.text();
@@ -76,9 +146,11 @@ export async function apiFetch(path, { method = "GET", token, body, isFormData =
 }
 
 export async function fetchDocumentBlobUrl(patientId, storedFilename, token) {
+  const session = await getActiveSession();
+  const activeToken = session?.token || token;
   const res = await fetch(
     `/api/v1/documents/${encodeURIComponent(patientId)}/files/${encodeURIComponent(storedFilename)}`,
-    { headers: { Authorization: `Bearer ${token}` } }
+    { headers: { "X-Firebase-Token": activeToken } }
   );
   if (!res.ok) {
     throw new Error(`Unable to load file (${res.status})`);

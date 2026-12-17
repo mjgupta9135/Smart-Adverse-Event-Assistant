@@ -1,39 +1,89 @@
 import React, { useEffect, useState } from "react";
 import { ShieldCheck, LogOut } from "lucide-react";
-import { apiFetch } from "./api";
+import { apiFetch, firebaseRefreshToken, SESSION_KEY, SESSION_TTL_MS } from "./api";
 import HeroPage from "./components/HeroPage";
 import AuthPage from "./components/AuthPage";
 import PatientPortal from "./components/PatientPortal";
 import DoctorPortal from "./components/DoctorPortal";
 import AdminPortal from "./components/AdminPortal";
 
-const SESSION_KEY = "smart_pv_session_v1";
+function loadSavedSession() {
+  try {
+    const saved = localStorage.getItem(SESSION_KEY);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved);
+    if (parsed?.expiresAt && Date.now() > parsed.expiresAt) {
+      localStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    if (parsed?.token && parsed?.profile?.role) return parsed;
+  } catch {
+    localStorage.removeItem(SESSION_KEY);
+  }
+  return null;
+}
 
 export default function App() {
-  const [view, setView] = useState("hero"); // hero | login | signup | portal
+  const [session, setSession] = useState(() => loadSavedSession());
+  const [view, setView] = useState(() => (loadSavedSession() ? "portal" : "hero"));
   const [authRole, setAuthRole] = useState("patient");
-  const [session, setSession] = useState(null);
 
   useEffect(() => {
-    const saved = localStorage.getItem(SESSION_KEY);
+    const saved = loadSavedSession();
     if (!saved) return;
-    try {
-      const parsed = JSON.parse(saved);
-      if (!parsed?.token) return;
-      apiFetch("/api/v1/auth/me", { token: parsed.token })
-        .then((profile) => {
-          setSession({ token: parsed.token, profile });
-          setView("portal");
-        })
-        .catch(() => localStorage.removeItem(SESSION_KEY));
-    } catch {
-      localStorage.removeItem(SESSION_KEY);
+
+    let cancelled = false;
+    async function verifyOrRefresh() {
+      try {
+        const profile = await apiFetch("/api/v1/auth/me", { token: saved.token });
+        if (cancelled) return;
+        const updated = { ...saved, profile };
+        localStorage.setItem(SESSION_KEY, JSON.stringify(updated));
+        setSession(updated);
+        setView("portal");
+      } catch (err) {
+        if (err.status === 401 && saved.refreshToken) {
+          try {
+            const refreshed = await firebaseRefreshToken(saved.refreshToken);
+            const profile = await apiFetch("/api/v1/auth/me", { token: refreshed.idToken });
+            if (cancelled) return;
+            const updated = {
+              ...saved,
+              token: refreshed.idToken,
+              refreshToken: refreshed.refreshToken,
+              profile,
+            };
+            localStorage.setItem(SESSION_KEY, JSON.stringify(updated));
+            setSession(updated);
+            setView("portal");
+          } catch {
+            if (cancelled) return;
+            localStorage.removeItem(SESSION_KEY);
+            setSession(null);
+            setView("hero");
+          }
+        } else if (err.status === 401) {
+          if (cancelled) return;
+          localStorage.removeItem(SESSION_KEY);
+          setSession(null);
+          setView("hero");
+        }
+      }
     }
+
+    verifyOrRefresh();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   function handleAuthSuccess(nextSession) {
-    setSession(nextSession);
-    localStorage.setItem(SESSION_KEY, JSON.stringify(nextSession));
+    const withExpiry = {
+      ...nextSession,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    };
+    setSession(withExpiry);
+    localStorage.setItem(SESSION_KEY, JSON.stringify(withExpiry));
     setView("portal");
   }
 

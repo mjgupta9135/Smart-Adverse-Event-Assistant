@@ -1,3 +1,4 @@
+import { CaseListShimmer } from "./Shimmer";
 import React, { useEffect, useState, useCallback } from "react";
 import {
   LayoutDashboard,
@@ -10,10 +11,22 @@ import {
   AlertCircle,
   CheckCircle2,
   ExternalLink,
+  Stethoscope,
+  Clock,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { apiFetch, fetchDocumentBlobUrl, resolveStoredFilename } from "../api";
 
 const STATUS_STEPS = ["UPLOADED", "PROCESSING", "READY_FOR_REVIEW", "UNDER_REVIEW", "FINALIZED"];
+
+const STATUS_HELP = {
+  UPLOADED: "Your documents have been received and are queued for automated screening.",
+  PROCESSING: "Our system is securely processing your uploaded files for clinician review.",
+  READY_FOR_REVIEW: "Your case is ready and waiting for a specialist doctor to review.",
+  UNDER_REVIEW: "A doctor is actively reviewing your case. Recommendations will appear here once finalized.",
+  FINALIZED: "Your case review is complete. See your doctor's summary and guidance below.",
+};
 
 function StatusStepper({ status }) {
   const idx = STATUS_STEPS.indexOf(status);
@@ -180,7 +193,7 @@ export default function PatientPortal({ token, profile }) {
             </div>
 
             {loading ? (
-              <p className="muted">Loading your cases...</p>
+              <CaseListShimmer count={3} />
             ) : cases.length === 0 ? (
               <div style={{ textAlign: "center", padding: "32px 12px" }}>
                 <p className="muted">You have not submitted any adverse event cases yet.</p>
@@ -192,12 +205,23 @@ export default function PatientPortal({ token, profile }) {
               <div style={{ display: "grid", gap: 14 }}>
                 {cases.map((c) => {
                   const isOpen = selectedCase === c.patient_id;
+                  const summary = c.doctor_summary;
                   return (
                     <div
                       key={c.patient_id}
-                      style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 16, background: "#fff" }}
+                      style={{
+                        border: isOpen ? "1.5px solid var(--primary)" : "1px solid var(--border)",
+                        borderRadius: 10,
+                        padding: 16,
+                        background: "#fff",
+                        transition: "border-color 0.15s ease",
+                      }}
                     >
-                      <div className="row-between">
+                      <div
+                        className="row-between"
+                        style={{ cursor: "pointer" }}
+                        onClick={() => setSelectedCase(isOpen ? null : c.patient_id)}
+                      >
                         <div>
                           <div className="row-gap">
                             <strong style={{ fontSize: "1.02rem" }}>{c.patient_id}</strong>
@@ -210,30 +234,149 @@ export default function PatientPortal({ token, profile }) {
                           </div>
                         </div>
                         <button
+                          type="button"
                           className="btn btn-secondary btn-sm"
-                          onClick={() => setSelectedCase(isOpen ? null : c.patient_id)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedCase(isOpen ? null : c.patient_id);
+                          }}
                         >
-                          {isOpen ? "Hide Files" : `View Files (${(c.uploaded_documents || []).length})`}
+                          {isOpen ? (
+                            <>Hide Details <ChevronUp size={14} /></>
+                          ) : (
+                            <>View Details <ChevronDown size={14} /></>
+                          )}
                         </button>
                       </div>
 
                       <StatusStepper status={c.status} />
 
                       {isOpen && (
-                        <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
-                          <div className="muted" style={{ fontSize: "0.83rem", marginBottom: 8 }}>
-                            Uploaded Evidence Files:
-                          </div>
-                          <div className="row-gap">
-                            {(c.uploaded_documents || []).map((doc, idx) => (
-                              <button
-                                key={idx}
-                                className="btn btn-secondary btn-sm"
-                                onClick={() => openFile(c.patient_id, doc)}
+                        <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--border)", display: "grid", gap: 14 }}>
+                          {c.status === "FINALIZED" ? (
+                            <div style={{ display: "grid", gap: 12 }}>
+                              {/* 1. Did this medicine cause the reaction? */}
+                              <div
+                                style={{
+                                  background: "#f0fdf4",
+                                  border: "1px solid #bbf7d0",
+                                  borderRadius: 10,
+                                  padding: 16,
+                                }}
                               >
-                                <ExternalLink size={13} /> {doc.doc_type}: {doc.filename}
-                              </button>
-                            ))}
+                                <div className="row-between" style={{ marginBottom: 10 }}>
+                                  <div className="row-gap" style={{ color: "#15803d" }}>
+                                    <Stethoscope size={18} />
+                                    <strong>Is This Reaction From Your Medicine?</strong>
+                                  </div>
+                                  {summary?.reaction_likelihood && (
+                                    <span className="badge badge-FINALIZED">{summary.reaction_likelihood}</span>
+                                  )}
+                                </div>
+
+                                <div style={{ fontSize: "0.93rem", color: "#0f172a", marginBottom: 8 }}>
+                                  {summary?.reaction_explanation ||
+                                    "Your doctor has reviewed your case and finalized your guidance below."}
+                                </div>
+
+                                <div className="grid-2" style={{ gap: 10, marginTop: 10, fontSize: "0.87rem" }}>
+                                  {summary?.suspected_medicine && (
+                                    <div>
+                                      <span className="muted">Medicine Reviewed: </span>
+                                      <strong>{summary.suspected_medicine}</strong>
+                                    </div>
+                                  )}
+                                  {Array.isArray(summary?.reported_symptoms) && summary.reported_symptoms.length > 0 && (
+                                    <div>
+                                      <span className="muted">Symptoms Reported: </span>
+                                      <strong>{summary.reported_symptoms.join(", ")}</strong>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* 2. Allergy / Safety Alert if present */}
+                              {summary?.allergy_alert && (
+                                <div className="alert alert-error" style={{ marginBottom: 0 }}>
+                                  <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                                  <div>
+                                    <strong>Important Allergy Warning</strong>
+                                    <div style={{ marginTop: 3 }}>{summary.allergy_alert}</div>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* 3. What You Should Do Next (Detailed Steps) */}
+                              <div
+                                style={{
+                                  background: "#ffffff",
+                                  border: "1px solid var(--border)",
+                                  borderRadius: 10,
+                                  padding: 16,
+                                }}
+                              >
+                                <strong style={{ display: "block", marginBottom: 8, color: "#0f172a" }}>
+                                  What You Should Do Next
+                                </strong>
+                                {summary?.doctor_message && (
+                                  <div
+                                    style={{
+                                      background: "#f8fafc",
+                                      borderLeft: "3px solid var(--primary)",
+                                      padding: "10px 12px",
+                                      borderRadius: 6,
+                                      marginBottom: 12,
+                                      fontSize: "0.92rem",
+                                    }}
+                                  >
+                                    <strong>Message from your Doctor ({summary.department || "Clinical Team"}):</strong>
+                                    <div style={{ marginTop: 4 }}>{summary.doctor_message}</div>
+                                  </div>
+                                )}
+                                <ol style={{ margin: 0, paddingLeft: 20, display: "grid", gap: 6, fontSize: "0.92rem" }}>
+                                  {(summary?.what_to_do_next || []).map((step, i) => (
+                                    <li key={i}>{step}</li>
+                                  ))}
+                                </ol>
+                              </div>
+
+                              {/* 4. Emergency Warning Signs */}
+                              {Array.isArray(summary?.emergency_signs) && summary.emergency_signs.length > 0 && (
+                                <div className="alert alert-warn" style={{ marginBottom: 0 }}>
+                                  <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                                  <div>
+                                    <strong>Seek Emergency Medical Care Immediately If You Notice:</strong>
+                                    <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: "0.88rem" }}>
+                                      {summary.emergency_signs.map((sign, i) => (
+                                        <li key={i}>{sign}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="alert alert-info" style={{ marginBottom: 0 }}>
+                              <Clock size={18} style={{ flexShrink: 0 }} />
+                              <span>{STATUS_HELP[c.status] || "Your case is currently being processed."}</span>
+                            </div>
+                          )}
+
+                          <div>
+                            <div className="muted" style={{ fontSize: "0.83rem", marginBottom: 8, fontWeight: 600 }}>
+                              Your Uploaded Evidence Files ({(c.uploaded_documents || []).length}):
+                            </div>
+                            <div className="row-gap">
+                              {(c.uploaded_documents || []).map((doc, idx) => (
+                                <button
+                                  key={idx}
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => openFile(c.patient_id, doc)}
+                                >
+                                  <ExternalLink size={13} /> {doc.doc_type}: {doc.filename}
+                                </button>
+                              ))}
+                            </div>
                           </div>
                         </div>
                       )}

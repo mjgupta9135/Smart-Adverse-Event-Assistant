@@ -31,3 +31,4 @@ requests
 structlog
 google-cloud-speech==2.41.0
 google-cloud-modelarmor==0.7.5
+email-validator

@@ -89,6 +89,7 @@ Strict Anti-Hallucination Rules:
 4. Set audio_quality strictly to CLEAR, BACKGROUND_NOISE, or PARTIALLY_INAUDIBLE.
 5. Under evidence_quotes, copy 2-4 exact verbatim substrings directly from english_translation (or verbatim_transcript) supporting the drug mentioned, symptoms, and action taken.
 6. If any detail is not spoken in the audio, return null (or an empty list) and never fabricate information.
+7. CRITICAL ANTI-HALLUCINATION RULE: If the audio contains NO intelligible human speech (e.g., silence, static, background noise, or a pure tone/beep), set audio_quality to PARTIALLY_INAUDIBLE, set verbatim_transcript and english_translation to empty strings, return null/empty lists for all clinical fields and evidence_quotes, and NEVER invent a patient story, drug name, or symptom.
 """
 
 
@@ -98,6 +99,7 @@ class GeminiExtractionService:
             vertexai=True,
             project=settings.GCP_PROJECT_ID,
             location=settings.GEMINI_LOCATION,
+            http_options=types.HttpOptions(timeout=120_000),
         )
         self.model = settings.GEMINI_MODEL
 
@@ -498,7 +500,7 @@ class GeminiExtractionService:
             doc=doc,
             doc_type="audio_description",
             system_instruction=AUDIO_DESCRIPTION_SYSTEM_INSTRUCTION,
-            user_prompt="Transcribe this patient voice recording verbatim in its original language, translate it faithfully into English, and extract the suspected drug mentioned, dose count before onset, onset timing, reported adverse symptoms, severity indicators, action taken with the drug, and outcome.",
+            user_prompt="Transcribe this patient voice recording verbatim in its original language, translate it faithfully into English, and extract the suspected drug mentioned, dose count before onset, onset timing, reported adverse symptoms, severity indicators, action taken with the drug, and outcome. If there is no intelligible human speech (only silence, noise, or tones), do NOT hallucinate—leave transcript, translation, and clinical fields empty/null.",
             schema_cls=AudioDescriptionExtraction,
         )
 

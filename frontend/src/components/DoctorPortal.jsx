@@ -1,3 +1,4 @@
+import { CaseListShimmer } from "./Shimmer";
 import React, { useEffect, useState, useCallback } from "react";
 import { RefreshCw, Eye, AlertCircle } from "lucide-react";
 import { apiFetch } from "../api";
@@ -28,6 +29,25 @@ export default function DoctorPortal({ token, profile }) {
   useEffect(() => {
     if (!activeCaseId) loadAssigned();
   }, [activeCaseId, loadAssigned]);
+
+  if (profile.verification_status === "pending" || profile.verification_status === "rejected") {
+    return (
+      <div className="container">
+        <div className="card" style={{ maxWidth: 620, margin: "32px auto", textAlign: "center", padding: 36 }}>
+          <h2 style={{ marginTop: 0 }}>
+            {profile.verification_status === "rejected"
+              ? "Doctor Verification Rejected"
+              : "Account Pending Admin Verification"}
+          </h2>
+          <p className="muted">
+            {profile.verification_status === "rejected"
+              ? "Your doctor registration was not approved by the administrator. Please contact your hospital admin."
+              : `Thank you for registering, ${profile.full_name} (${profile.department || "General Medicine"}). An administrator must verify your credentials before you can access assigned patient cases.`}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (activeCaseId) {
     return (
@@ -109,7 +129,7 @@ export default function DoctorPortal({ token, profile }) {
 
       <div className="card">
         {loading ? (
-          <p className="muted">Loading assigned cases...</p>
+          <CaseListShimmer count={3} />
         ) : visible.length === 0 ? (
           <p className="muted">No cases in this queue.</p>
         ) : (

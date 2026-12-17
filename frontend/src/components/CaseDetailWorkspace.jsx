@@ -1,3 +1,4 @@
+import { WorkspaceShimmer } from "./Shimmer";
 import React, { useEffect, useState, useCallback } from "react";
 import {
   ArrowLeft,
@@ -28,6 +29,7 @@ export default function CaseDetailWorkspace({ patientId, token, profile, onBack 
   // Editable draft fields
   const [timelineHint, setTimelineHint] = useState("");
   const [clinicalNotes, setClinicalNotes] = useState("");
+  const [patientGuidance, setPatientGuidance] = useState("");
   const [recommendedAction, setRecommendedAction] = useState("");
   const [causalityNote, setCausalityNote] = useState("");
   const [rawJsonText, setRawJsonText] = useState("{}");
@@ -43,6 +45,7 @@ export default function CaseDetailWorkspace({ patientId, token, profile, onBack 
       (icsrArt && typeof icsrArt === "object" ? icsrArt : {});
     setTimelineHint(base.reporting_timeline_hint || "");
     setClinicalNotes(base.clinician_review_notes || "");
+    setPatientGuidance(base.patient_facing_guidance || "");
     setRecommendedAction(base.recommended_clinical_action || "");
     setCausalityNote(base.clinician_causality_override || "");
     setRawJsonText(JSON.stringify(base, null, 2));
@@ -124,6 +127,7 @@ export default function CaseDetailWorkspace({ patientId, token, profile, onBack 
       ...baseObj,
       reporting_timeline_hint: timelineHint || baseObj.reporting_timeline_hint || "EXPEDITED_15_DAY_REVIEW_CANDIDATE",
       clinician_review_notes: clinicalNotes,
+      patient_facing_guidance: patientGuidance,
       recommended_clinical_action: recommendedAction,
       clinician_causality_override: causalityNote,
       reviewed_by_email: profile.email,
@@ -247,7 +251,7 @@ export default function CaseDetailWorkspace({ patientId, token, profile, onBack 
       )}
 
       {loading && !caseData ? (
-        <div className="card"><p className="muted">Loading clinical case workspace...</p></div>
+        <div className="card"><WorkspaceShimmer /></div>
       ) : caseData ? (
         <>
           <div className="card" style={{ marginBottom: 18 }}>
@@ -546,6 +550,16 @@ export default function CaseDetailWorkspace({ patientId, token, profile, onBack 
                   placeholder="Document clinical verification of allergy history, dechallenge response, and MedDRA/ICSR edits..."
                   value={clinicalNotes}
                   onChange={(e) => setClinicalNotes(e.target.value)}
+                />
+              </div>
+
+              <div className="field">
+                <label>Message to Patient (Visible in Patient Portal After Finalization)</label>
+                <textarea
+                  disabled={isReadOnly}
+                  placeholder="Write clear, plain-language instructions for the patient (e.g., Stop taking AMOXYCLAV-625 immediately and visit your doctor for a non-penicillin alternative)..."
+                  value={patientGuidance}
+                  onChange={(e) => setPatientGuidance(e.target.value)}
                 />
               </div>
 

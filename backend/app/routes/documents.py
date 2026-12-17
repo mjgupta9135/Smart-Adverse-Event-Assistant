@@ -1,13 +1,20 @@
+from datetime import datetime, timezone
 from typing import Optional
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import Response
 
+from app.config.settings import settings
+from app.dependencies.auth import CurrentUser, require_roles
+from app.schemas.cases import UploadedDocumentItem
 from app.schemas.document import (
     DocumentListResponse,
     DocumentMetadata,
     DocumentType,
     PatientBundleUploadResponse,
 )
+from app.services import firestore_service
+from app.services.pipeline_service import run_automated_case_pipeline
 from app.services.gcs_service import gcs_service
 from app.services.model_armor_service import (
     MAX_DIRECT_IMAGE_BYTES,
@@ -21,6 +28,29 @@ from app.utils.exceptions import AppException
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
+DOC_TYPE_MAP = {
+    DocumentType.MEDICAL_HISTORY.value: "medical_report",
+    DocumentType.PRESCRIPTION_OR_BILL.value: "prescription_bill",
+    DocumentType.MEDICINE_PHOTO.value: "medicine_image",
+    DocumentType.AUDIO_DESCRIPTION.value: "audio_note",
+}
+
+
+def _assert_document_access(patient_id: str, user: CurrentUser) -> None:
+    """Enforce case ownership for patients and assignment/department for doctors."""
+    if user.role == "admin":
+        return
+    case_data = firestore_service.get_case(patient_id)
+    if not case_data:
+        raise HTTPException(status_code=404, detail={"error": "CASE_NOT_FOUND"})
+    if user.role == "patient" and case_data.get("patient_uid") != user.uid:
+        raise HTTPException(status_code=403, detail={"error": "FORBIDDEN"})
+    if user.role == "doctor":
+        is_assigned = case_data.get("assigned_doctor_uid") == user.uid
+        in_dept = bool(user.department and case_data.get("department") == user.department)
+        if not (is_assigned or in_dept):
+            raise HTTPException(status_code=403, detail={"error": "FORBIDDEN"})
+
 
 @router.post(
     "/upload",
@@ -28,10 +58,12 @@ router = APIRouter(prefix="/documents", tags=["Documents"])
     status_code=status.HTTP_201_CREATED,
 )
 async def upload_patient_documents(
+    background_tasks: BackgroundTasks,
     medical_history: Optional[UploadFile] = File(None, description="Medical history report"),
     prescription_or_bill: Optional[UploadFile] = File(None, description="Medical prescription or bill"),
     medicine_photo: Optional[UploadFile] = File(None, description="Medicine photo"),
     audio_description: Optional[UploadFile] = File(None, description="Audio description"),
+    user: CurrentUser = Depends(require_roles("patient", "admin")),
 ):
     provided = {
         DocumentType.MEDICAL_HISTORY: medical_history,
@@ -182,6 +214,50 @@ async def upload_patient_documents(
 
     patient_id, uploaded_docs = gcs_service.upload_patient_bundle(files_payload)
 
+    # Create Firestore case with uploaded_documents metadata
+    now_iso = datetime.now(timezone.utc).isoformat()
+    bucket_name = getattr(settings, "GCS_BUCKET_NAME", "")
+    case_docs = []
+    for doc in uploaded_docs:
+        raw_type = doc.get("document_type")
+        raw_type_val = raw_type.value if isinstance(raw_type, DocumentType) else str(raw_type)
+        gcs_uri = doc.get("gcs_uri") or (
+            f"gs://{bucket_name}/{doc.get('gcs_path') or doc.get('blob_name') or doc.get('stored_filename', '')}"
+        )
+        case_docs.append(
+            UploadedDocumentItem(
+                doc_type=DOC_TYPE_MAP.get(raw_type_val, "medical_report"),
+                filename=doc.get("original_filename") or doc.get("filename") or doc.get("stored_filename", ""),
+                gcs_uri=gcs_uri,
+                content_type=doc.get("content_type") or "application/octet-stream",
+                uploaded_at=(doc.get("uploaded_at").isoformat() if hasattr(doc.get("uploaded_at"), "isoformat") else (str(doc.get("uploaded_at")) if doc.get("uploaded_at") else now_iso)),
+            )
+        )
+
+    first_uri = case_docs[0].gcs_uri if case_docs else ""
+    gcs_prefix = first_uri.rsplit("/", 1)[0] + "/" if "/" in first_uri else f"gs://{bucket_name}/{patient_id}/"
+
+    firestore_service.create_case(
+        patient_id=patient_id,
+        patient_uid=user.uid,
+        gcs_prefix=gcs_prefix,
+        uploaded_documents=case_docs,
+    )
+    firestore_service.write_audit_log(
+        actor_uid=user.uid,
+        actor_role=user.role,
+        action="CASE_UPLOADED",
+        resource_id=patient_id,
+        metadata={"document_count": len(case_docs)},
+    )
+
+    background_tasks.add_task(
+        run_automated_case_pipeline,
+        patient_id=patient_id,
+        actor_uid=user.uid,
+        actor_role=user.role,
+    )
+
     return PatientBundleUploadResponse(
         message="All four documents uploaded successfully",
         patient_id=patient_id,
@@ -191,7 +267,11 @@ async def upload_patient_documents(
 
 
 @router.get("/{patient_id}", response_model=DocumentListResponse)
-async def list_patient_documents(patient_id: str):
+async def list_patient_documents(
+    patient_id: str,
+    user: CurrentUser = Depends(require_roles("patient", "doctor", "admin")),
+):
+    _assert_document_access(patient_id, user)
     docs = gcs_service.list_documents(patient_id=patient_id)
     return DocumentListResponse(
         patient_id=patient_id,
@@ -201,7 +281,12 @@ async def list_patient_documents(patient_id: str):
 
 
 @router.get("/{patient_id}/files/{stored_filename}")
-async def download_patient_document(patient_id: str, stored_filename: str):
+async def download_patient_document(
+    patient_id: str,
+    stored_filename: str,
+    user: CurrentUser = Depends(require_roles("patient", "doctor", "admin")),
+):
+    _assert_document_access(patient_id, user)
     content, content_type, filename = gcs_service.download_document(
         patient_id=patient_id,
         stored_filename=stored_filename,

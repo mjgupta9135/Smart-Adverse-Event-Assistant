@@ -1,17 +1,23 @@
-from app.services.model_armor_service import screen_image_bytes
-from app.services.speech_service import transcribe_audio_bytes
 import os
-from fastapi import APIRouter, File, HTTPException, UploadFile
 
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+
+from app.dependencies.auth import require_roles
 from app.schemas.safety import SafetyConfigResponse, ScreenTextRequest
 from app.services.model_armor_service import (
     SafetyScreenResult,
+    screen_image_bytes,
     screen_model_output,
     screen_pdf_bytes,
     screen_user_text,
 )
+from app.services.speech_service import transcribe_audio_bytes
 
-router = APIRouter(prefix="/api/v1/safety", tags=["Sprint 7 - Responsible AI & Safety"])
+router = APIRouter(
+    prefix="/api/v1/safety",
+    tags=["Sprint 7 - Responsible AI & Safety"],
+    dependencies=[Depends(require_roles("admin"))],
+)
 
 
 @router.get("/config", response_model=SafetyConfigResponse)
@@ -60,6 +66,7 @@ async def screen_pdf_endpoint(
         context=context,
         block_on_match=True,
     )
+
 
 @router.post("/screen-audio")
 async def screen_audio_endpoint(

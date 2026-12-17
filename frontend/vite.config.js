@@ -11,6 +11,15 @@ export default defineConfig({
       "/api": {
         target: "http://127.0.0.1:8001",
         changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq, req) => {
+            const fbToken = req.headers["x-firebase-token"];
+            if (fbToken) {
+              proxyReq.setHeader("Authorization", `Bearer ${fbToken}`);
+              proxyReq.removeHeader("x-firebase-token");
+            }
+          });
+        },
       },
       "/_firebase": {
         target: "https://identitytoolkit.googleapis.com",
